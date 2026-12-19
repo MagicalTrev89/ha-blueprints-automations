@@ -2,11 +2,17 @@ blueprint:
   name: Automation 3 - Octopus 6 Hours Limit
   author: TechGuides
   source_url: https://github.com/MagicalTrev89/ha-blueprints-automations/blob/master/foxess-hypervolt/automation3-octopus6hours.yaml
-  description: | 
+  description: |
     ## Stop Charging Reasons
-    This automation will stop charging your EV when any of the following conditions are met:
-    1. The charge time is about to exceed 5 Hours 55 mins, Will attempt to stop charging 5 minutes before the limit is reached.
-    2. The charge time has exceeded 6 Hours. Notification will be sent if enabled.
+    This automation stops charging your EV when the Octopus charge time sensor goes above the threshold:
+    1. The Octopus Intelligent smart charge switch is turned off.
+    2. The EV charging switch (for example the Hypervolt charging switch) is turned off at the same moment, so a charger that is in Boost mode, or running without Octopus control, stops too.
+
+    The stop is checked after 30 seconds and retried, up to 3 attempts. A notification is sent when both switches are off, or a warning if they could not be stopped.
+    If the EV charging switch is turned on again while the charge time is still above the threshold, it is stopped again.
+
+    ## Reset
+    When the charge time drops back below the threshold, Octopus smart charge is turned back on. The EV charging switch is also turned back on if you enable that option below.
   domain: automation
   homeassistant:
     min_version: 2025.8.3
@@ -20,7 +26,7 @@ blueprint:
             domain: sensor
     octopus_charging_entity:
       name: Octopus Charging Entity
-      description: Octopus Intelligent dispatching sensor that shows when Intelligent control is enabled/disabled
+      description: Octopus Intelligent smart charge switch that is turned off at the limit and back on at the reset
       selector:
         entity:
           filter:
@@ -28,11 +34,17 @@ blueprint:
             integration: octopus_energy
     ev_charging_entity:
       name: EV Charging Entity
-      description: The entity that shows when the EV is charging, used to trigger the automation to check
+      description: The EV charger switch, for example the Hypervolt charging switch. It is turned off together with the Octopus switch at the limit, and stopped again if it is turned on while still over the limit
       selector:
         entity:
           filter:
             domain: switch
+    restore_ev_charging:
+      name: Turn the EV charging switch back on at reset?
+      description: When the charge time drops back below the threshold, also turn the EV charging switch back on. Octopus smart charge is always turned back on. Off by default so existing setups behave as before
+      default: false
+      selector:
+        boolean:
     notification_device:
       name: Notification Device
       description: The mobile_app device to send notifications to, i.e notify.mobile_app_my_iphone, unfortuently, its not possible to provide a workable dropdown, you must get the name from your app
@@ -56,8 +68,13 @@ blueprint:
       default: 5.917
       selector:
         text:
+mode: queued
+max: 5
 variables:
   notification_enabled: !input notification_enabled
+  restore_ev_charging: !input restore_ev_charging
+  octopus_switch: !input octopus_charging_entity
+  ev_switch: !input ev_charging_entity
 triggers:
   - trigger: numeric_state
     id: daily_ev_charge_time
@@ -71,65 +88,123 @@ triggers:
     id: EV_charging
     entity_id: !input ev_charging_entity
     to: "on"
-    enabled: false
 conditions:
   # No conditions, as they are handled in the actions
 actions:
   - choose:
-      - alias: Disable Intelligent Dispatching
+      - alias: Stop smart charge and the EV charger
         conditions:
           - condition: numeric_state
             entity_id: !input octopus_charge_time
             above: !input time_threshold
-          - condition: state
-            entity_id: !input octopus_charging_entity
-            state: "on"
+          - condition: or
+            conditions:
+              - condition: state
+                entity_id: !input octopus_charging_entity
+                state: "on"
+              - condition: state
+                entity_id: !input ev_charging_entity
+                state: "on"
         sequence:
-          - action: switch.turn_off
-            target:
-              entity_id: !input octopus_charging_entity
+          - alias: Turn both off together, check, retry up to 3 attempts
+            repeat:
+              sequence:
+                - parallel:
+                    - action: switch.turn_off
+                      continue_on_error: true
+                      target:
+                        entity_id: !input octopus_charging_entity
+                    - action: switch.turn_off
+                      continue_on_error: true
+                      target:
+                        entity_id: !input ev_charging_entity
+                - wait_template: >-
+                    {{ is_state(octopus_switch, 'off') and is_state(ev_switch, 'off') }}
+                  timeout: "00:00:30"
+                  continue_on_timeout: true
+              until:
+                - condition: or
+                  conditions:
+                    - condition: and
+                      conditions:
+                        - condition: state
+                          entity_id: !input octopus_charging_entity
+                          state: "off"
+                        - condition: state
+                          entity_id: !input ev_charging_entity
+                          state: "off"
+                    - condition: template
+                      value_template: "{{ repeat.index >= 3 }}"
+          - variables:
+              stopped: >-
+                {{ is_state(octopus_switch, 'off') and is_state(ev_switch, 'off') }}
+              stop_message: >-
+                {{ 'Disabled: Charge time has exceeded threshold' if stopped
+                   else 'Failed: Charge time has exceeded threshold but charging could not be stopped, please check the charger' }}
           - alias: Notification
             choose:
               - alias: Notify if enabled
-                conditions:                
+                conditions:
                   - condition: template
-                    alias: Are Notifications Enabled? 
-                    value_template: >- 
+                    alias: Are Notifications Enabled?
+                    value_template: >-
                       {{ notification_enabled }}
                 sequence:
-                  - service: !input notification_device
+                  - action: !input notification_device
                     data:
                       title: Octopus Intelligent
-                      message: "Disabled: Charge time has exceeded threshold"         
+                      message: "{{ stop_message }}"
           - event: !input notification_event
             event_data:
               title: Octopus Intelligent
-              message: "Disabled: Charge time has exceeded threshold"  
+              message: "{{ stop_message }}"
       - alias: Enable Intelligent Dispatching
         conditions:
+          - condition: trigger
+            id: daily_ev_charge_time_reset
           - condition: numeric_state
             entity_id: !input octopus_charge_time
             below: !input time_threshold
-          - condition: state
-            entity_id: !input octopus_charging_entity
-            state: "off"
+          - condition: or
+            conditions:
+              - condition: state
+                entity_id: !input octopus_charging_entity
+                state: "off"
+              - condition: and
+                conditions:
+                  - condition: template
+                    alias: Restore the EV charging switch?
+                    value_template: "{{ restore_ev_charging }}"
+                  - condition: state
+                    entity_id: !input ev_charging_entity
+                    state: "off"
         sequence:
           - action: switch.turn_on
+            continue_on_error: true
             target:
               entity_id: !input octopus_charging_entity
+          - if:
+              - condition: template
+                alias: Restore the EV charging switch?
+                value_template: "{{ restore_ev_charging }}"
+            then:
+              - action: switch.turn_on
+                continue_on_error: true
+                target:
+                  entity_id: !input ev_charging_entity
           - alias: Notification
             choose:
               - alias: Notify if enabled
-                conditions:                
+                conditions:
                   - condition: template
-                    alias: Are Notifications Enabled? 
-                    value_template: >- 
+                    alias: Are Notifications Enabled?
+                    value_template: >-
                       {{ notification_enabled }}
                 sequence:
-                  - service: !input notification_device
+                  - action: !input notification_device
                     data:
                       title: Octopus Intelligent
-                      message: "Enabled: Charge time is below threshold"         
+                      message: "Enabled: Charge time is below threshold"
           - event: !input notification_event
             event_data:
               title: Octopus Intelligent
