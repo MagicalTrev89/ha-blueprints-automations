@@ -1,0 +1,439 @@
+blueprint:
+  name: Axle export + EV battery care (GivTCP + Zappi)
+  description: >
+    One automation that runs the battery and car together: exports during Axle events, tops up first only if you ask,
+    stops the battery draining into the car, and charges it overnight.
+    Replaces "EV Drain Protection - GivEnergy - Zappi". Never run both.
+
+    Axle must be in Self-Dispatch mode. You need two helpers: a Toggle (on/off switch for this automation) and a
+    Text helper with its maximum length set to 255 (its memory, do not edit it).
+  domain: automation
+  source_url: https://github.com/MagicalTrev89/ha-blueprints-automations/blob/master/givenergy-zappi/AxleExport-GivTCP-zappi.yaml
+  homeassistant:
+    min_version: 2026.11.0
+  input:
+    helpers:
+      name: Helpers
+      icon: mdi:toggle-switch
+      input:
+        master:
+          name: On/off toggle
+          description: Turning this off cancels anything running and puts the car back.
+          selector: {entity: {filter: {domain: input_boolean}}}
+        memory:
+          name: Memory (Text helper, maximum length 255)
+          selector: {entity: {filter: {domain: input_text}}}
+        notify_service:
+          name: Phone notify action
+          description: For example notify.mobile_app_your_phone
+          selector: {text: {}}
+    battery:
+      name: Battery (GivTCP)
+      icon: mdi:home-battery
+      input:
+        serial:
+          name: Inverter serial number
+          description: As shown in the GivTCP entity names, for example the part after "sensor.givtcp_" and before "_soc".
+          selector: {text: {}}
+        min_soc:
+          name: Stop exporting at
+          default: 20
+          selector: {number: {min: 10, max: 60, unit_of_measurement: "%"}}
+    axle:
+      name: Axle (official Axle Energy integration)
+      icon: mdi:transmission-tower-export
+      input:
+        axle_start:
+          name: Event start
+          selector: {entity: {filter: {domain: sensor, integration: axle_energy}}}
+        axle_end:
+          name: Event end
+          selector: {entity: {filter: {domain: sensor, integration: axle_energy}}}
+        axle_type:
+          name: Event type
+          selector: {entity: {filter: {domain: sensor, integration: axle_energy}}}
+        axle_live:
+          name: Event in progress
+          selector: {entity: {filter: {domain: binary_sensor, integration: axle_energy}}}
+        axle_opted_in:
+          name: Participation
+          selector: {entity: {filter: {domain: binary_sensor, integration: axle_energy}}}
+    car:
+      name: Car (Zappi)
+      icon: mdi:ev-station
+      input:
+        zappi_power:
+          name: Zappi power
+          description: The "internal load ct1" sensor.
+          selector: {entity: {filter: {domain: sensor, integration: myenergi}}}
+        zappi_mode:
+          name: Zappi charge mode
+          selector: {entity: {filter: {domain: select, integration: myenergi}}}
+    tariff:
+      name: Tariff
+      icon: mdi:cash-clock
+      input:
+        cheap_sensors:
+          name: Cheap-rate sensors
+          description: The Octopus "off peak" sensor and the working "intelligent dispatching" sensor.
+          selector: {entity: {multiple: true, filter: {domain: binary_sensor}}}
+        import_rate:
+          name: Current import rate
+          selector: {entity: {filter: {domain: sensor}}}
+        export_rate:
+          name: Current export rate
+          selector: {entity: {filter: {domain: sensor}}}
+        night_start:
+          name: Overnight cheap rate starts
+          default: "23:30:00"
+          selector: {time: {}}
+        night_end:
+          name: Overnight cheap rate ends
+          default: "05:30:00"
+          selector: {time: {}}
+
+mode: queued
+max: 10
+max_exceeded: silent
+
+triggers:
+  - trigger: time_pattern
+    minutes: "/1"
+  - trigger: state
+    entity_id: !input axle_live
+    to: "on"
+  - trigger: state
+    entity_id: !input master
+  - trigger: event
+    event_type: mobile_app_notification_action
+    id: button
+
+conditions:
+  - "{{ trigger.id != 'button' or (trigger.event.data.action | default('')).startswith('AXLE_') }}"
+
+actions:
+  - variables:
+      i_master: !input master
+      i_mem: !input memory
+      i_notify: !input notify_service
+      i_serial: !input serial
+      i_floor: !input min_soc
+      i_start: !input axle_start
+      i_end: !input axle_end
+      i_type: !input axle_type
+      i_live: !input axle_live
+      i_in: !input axle_opted_in
+      i_zp: !input zappi_power
+      i_zm: !input zappi_mode
+      i_cheap: !input cheap_sensors
+      i_ir: !input import_rate
+      i_er: !input export_rate
+      i_ns: !input night_start
+      i_ne: !input night_end
+      g: "{{ 'givtcp_' ~ (i_serial | string | trim | lower) ~ '_' }}"
+      t: "{{ as_timestamp(now()) | int }}"
+      raw: "{{ states(i_mem) }}"
+      # What it remembers. s/e event start/end, k skip, c charge first, d finished (1 done, 2 stopped by user),
+      # g last alert, w warnings sent, x/xe export started/stopped, b/be charge, h/he battery hold, z Zappi mode, m inverter mode
+      mem: >-
+        {{ dict({'s': 0, 'e': 0, 'k': 0, 'c': 0, 'd': 0, 'g': 0, 'w': '', 'x': 0, 'xe': 0, 'b': 0, 'be': 0, 'h': 0, 'he': 0, 'z': '', 'm': ''},
+           **(raw[2:] | from_json(default={}) if raw.startswith('v1{') else {})) }}
+      msg: ""
+      buttons: []
+      kind: ""
+
+  # Stop straight away if the memory helper is missing or too short: nothing would be safe without it
+  - if: "{{ states[i_mem] is none or (state_attr(i_mem, 'max') | int(0)) < 255 }}"
+    then:
+      - action: persistent_notification.create
+        data:
+          notification_id: axle_setup
+          title: Axle automation is not running
+          message: The memory Text helper is missing, or its maximum length is below 255.
+      - stop: Memory helper not usable
+
+  # ---------- 1. Button taps ----------
+  - if: "{{ trigger.id == 'button' }}"
+    then:
+      - variables:
+          act: "{{ trigger.event.data.action }}"
+          right: "{{ mem.s > 0 and act.endswith('_' ~ mem.s) and mem.e > t }}"
+          mem: >-
+            {{ mem if not right else dict(mem, c=1) if act.startswith('AXLE_CHARGE_')
+               else dict(mem, k=1) if act.startswith('AXLE_SKIP_') else mem }}
+          msg: >-
+            {{ 'That event has changed or gone. Nothing was done.' if not right
+               else 'OK, charging the battery first.' if act.startswith('AXLE_CHARGE_') else 'OK, skipping this event.' }}
+          kind: event
+
+  # ---------- 2. Follow Axle: new, moved or cancelled events ----------
+  - variables:
+      online: "{{ states[i_start] is not none and states(i_start) != 'unavailable' and states(i_live) not in ['unavailable', 'unknown'] }}"
+      opted_out: "{{ is_state(i_in, 'off') }}"
+      ns: "{{ as_timestamp(states(i_start), 0) | int }}"
+      ne: "{{ as_timestamp(states(i_end), 0) | int }}"
+      valid: "{{ online and not opted_out and is_state(i_type, 'export') and ns > 0 and ne > ns }}"
+      master: "{{ is_state(i_master, 'on') }}"
+  - choose:
+      - conditions: "{{ valid and ne > t and (ns != mem.s or ne != mem.e) and (mem.x == 0 or ns == mem.s) }}"
+        sequence:
+          - variables:
+              moved: "{{ mem.e > t }}"
+              mem: "{{ dict(mem, e=ne) if ns == mem.s else dict(mem, s=ns, e=ne, k=0, c=0, d=0, g=0, w='') }}"
+              msg: >-
+                {{ 'Event moved. It is now' if moved else 'New export event:' }}
+                {{ ns | timestamp_custom('%a %d %b, %H:%M') }} to {{ ne | timestamp_custom('%H:%M') }}.
+              buttons: "{{ [{'action': 'AXLE_SKIP_' ~ ns, 'title': 'Skip this event'}] }}"
+              kind: event
+      - conditions: "{{ online and not valid and mem.x == 0 and mem.e > t }}"
+        sequence:
+          - variables:
+              msg: "{{ 'Event cancelled, or you are opted out. Nothing more will be exported.' if mem.k != 1 and not mem.d else '' }}"
+              mem: "{{ dict(mem, s=0, e=0, k=0, c=0, d=0, g=0, w='') }}"
+              kind: event
+
+  # ---------- 3. Where are we? ----------
+  - variables:
+      s: "{{ mem.s }}"
+      e: "{{ mem.e }}"
+      mins_to: "{{ (s - t) / 60 if s > 0 else 99999 }}"
+      in_window: "{{ s > 0 and s <= t < e }}"
+      clock: "{{ now().strftime('%H:%M:%S') }}"
+      night: "{{ (clock >= i_ns or clock < i_ne) if i_ns > i_ne else (i_ns <= clock < i_ne) }}"
+      age: "{{ states('sensor.' ~ g ~ 'data_age') | float(-1) }}"
+      soc: "{{ states('sensor.' ~ g ~ 'soc') | float(-1) if age < 600 else -1 }}"
+      soc_gone: >-
+        {{ soc < 0 and (age >= 600 or states['sensor.' ~ g ~ 'soc'] is none
+           or t - as_timestamp(states['sensor.' ~ g ~ 'soc'].last_changed) >= 600) }}
+      fe: "{{ states('select.' ~ g ~ 'force_export') }}"
+      fc: "{{ states('select.' ~ g ~ 'force_charge') }}"
+      pd: "{{ states('select.' ~ g ~ 'temp_pause_discharge') }}"
+      rate_now: "{{ states('number.' ~ g ~ 'battery_discharge_rate') | float(-1) }}"
+      cap: "{{ [states('sensor.' ~ g ~ 'battery_capacity_kwh') | float(8.2), 1] | max }}"
+      kw: "{{ [states('sensor.' ~ g ~ 'invertor_max_bat_rate') | float(2600) / 1000 * 0.96, 0.5] | max }}"
+      need: "{{ [100, (i_floor + (e - s) / 3600 * kw / 0.95 / cap * 100 + 3) | round(0, 'ceil')] | min if e > s else 0 }}"
+      # The same, plus what the house is likely to use before the event starts (0.4 kW)
+      need_now: "{{ [100, (need + ([mins_to, 0] | max) / 60 * 0.4 / 0.95 / cap * 100) | round(0, 'ceil')] | min if 0 < mins_to <= 245 else need }}"
+      zmode: "{{ states(i_zm) }}"
+      car_w: "{{ states(i_zp) | float(0) * (1000 if state_attr(i_zp, 'unit_of_measurement') == 'kW' else 1) }}"
+      # Two minutes' grace, so short dips in charging don't make the battery flip back and forth
+      car_on: >-
+        {{ car_w > 500 or ((mem.b > 0 or mem.h > 0) and states[i_zp] is not none
+           and t - as_timestamp(states[i_zp].last_changed) < 120) }}
+      cheap: "{{ expand(i_cheap) | selectattr('state', 'eq', 'on') | list | count > 0 }}"
+      coming: "{{ master and s > 0 and mem.k != 1 and mem.d == 0 and mins_to <= 3 and t < e }}"
+      want_topup: >-
+        {{ master and mem.c == 1 and mem.k != 1 and mem.d == 0 and 3 < mins_to <= 245 and not night and 0 <= soc < (need_now if mem.b > 0 else need_now - 3) }}
+      want_car_charge: "{{ master and car_on and cheap and not night and not coming and mem.x == 0 and soc >= 0 }}"
+      # At 100% this simply holds the battery full, so it does not drain into the car
+      want_charge: "{{ want_topup or want_car_charge }}"
+      want_hold: "{{ master and car_on and not cheap and not night and not coming and mem.x == 0 and not want_charge }}"
+
+  # ---------- 4. Alerts 4 hours and 1 hour before ----------
+  - variables:
+      stage: "{{ 2 if 0 < mins_to <= 60 else (1 if 60 < mins_to <= 240 else 0) }}"
+  - if: "{{ master and mem.k != 1 and stage > mem.g }}"
+    then:
+      - variables:
+          mem: "{{ dict(mem, g=stage) }}"
+          cost: "{{ (states(i_ir) | float(0.35) / 0.85 * 100) | round }}"
+          earn: "{{ (100 + states(i_er) | float(0.12) * 100) | round }}"
+          short: "{{ 0 <= soc < need_now - 3 }}"
+          msg: >-
+            {{ msg }} Export at {{ s | timestamp_custom('%H:%M') }} for {{ ((e - s) / 60) | round }} minutes.
+            {% if soc < 0 %}Battery level is not available, so check GivTCP.
+            {% elif not short %}Battery {{ soc | round }}%, which is enough. No need to charge first.
+            {% elif mem.c %}Battery {{ soc | round }}%, charging to about {{ need_now | round }}%.
+            {% else %}Battery {{ soc | round }}%, needs about {{ need_now | round }}% now to last the full event.
+            Charging first costs about {{ cost }}p per kWh exported and earns about {{ earn }}p, so it is
+            {{ 'worth it.' if earn > cost else 'not worth it.' }}{% endif %}
+            {% if car_w > 500 %}The car is charging and will be paused during the event.{% endif %}
+            {% if not online %}Axle can't be reached to confirm this event.{% endif %}
+          buttons: >-
+            {% set skip = {'action': 'AXLE_SKIP_' ~ s, 'title': 'Skip this event'} %}
+            {{ [{'action': 'AXLE_CHARGE_' ~ s, 'title': 'Charge battery first'}, skip] if short and not mem.c else [skip] }}
+          kind: event
+
+  # ---------- 5. Charging from the grid (top-up you asked for, or car in a cheap slot) ----------
+  - choose:
+      - conditions: "{{ want_charge and fc == 'Normal' and t - mem.b > 110 and t - mem.be > 50 }}"
+        sequence:
+          - variables:
+              mem: "{{ dict(mem, b=t) }}"
+          - action: number.set_value
+            continue_on_error: true
+            target: {entity_id: "{{ 'number.' ~ g ~ 'force_charge_num' }}"}
+            data:
+              value: >-
+                {{ 60 if not want_topup else
+                   [[((need_now - soc) / 100 * cap / kw / 0.9 * 60) | round(0, 'ceil'), (mins_to - 3) | int, 240] | min, 1] | max }}
+      - conditions: "{{ (mem.b > 0 and not want_charge and soc >= 0) or (coming and fc == 'Running') }}"
+        sequence:
+          - variables:
+              mem: "{{ dict(mem, b=0, be=t) }}"
+          - if: "{{ fc == 'Running' }}"
+            then:
+              - action: select.select_option
+                continue_on_error: true
+                target: {entity_id: "{{ 'select.' ~ g ~ 'force_charge' }}"}
+                data: {option: Cancel}
+      - conditions: "{{ mem.b == 0 and not want_charge and fc == 'Running' and 50 < t - mem.be < 900 }}"
+        sequence:
+          - action: select.select_option
+            continue_on_error: true
+            target: {entity_id: "{{ 'select.' ~ g ~ 'force_charge' }}"}
+            data: {option: Cancel}
+
+  # ---------- 6. Stop the battery draining into the car at peak rate ----------
+  # GivTCP must never be asked to pause while already paused: it can then save 0 W as the normal discharge rate
+  - choose:
+      - conditions: "{{ want_hold and pd == 'Normal' and rate_now > 0 and fc != 'Running' and fe != 'Running' and t - mem.h > 170 and t - mem.he > 170 }}"
+        sequence:
+          - variables:
+              mem: "{{ dict(mem, h=t) }}"
+          - action: number.set_value
+            continue_on_error: true
+            target: {entity_id: "{{ 'number.' ~ g ~ 'temp_pause_discharge_num' }}"}
+            data: {value: 120}
+      - conditions: "{{ mem.h > 0 and not want_hold and pd == 'Running' }}"
+        sequence:
+          - variables:
+              mem: "{{ dict(mem, he=t) }}"
+          - action: select.select_option
+            continue_on_error: true
+            target: {entity_id: "{{ 'select.' ~ g ~ 'temp_pause_discharge' }}"}
+            data: {option: Cancel}
+      - conditions: "{{ mem.h > 0 and not want_hold and pd == 'Normal' and rate_now > 0 and t - mem.h > 110 }}"
+        sequence:
+          - variables:
+              mem: "{{ dict(mem, h=0, he=t) }}"
+      # Safety net: the pause has ended but the discharge rate is still 0
+      - conditions: "{{ mem.h > 0 and pd == 'Normal' and rate_now == 0 and t - mem.h > 290 and t - mem.he > 290 }}"
+        sequence:
+          - variables:
+              mem: "{{ dict(mem, he=t) }}"
+          - action: number.set_value
+            continue_on_error: true
+            target: {entity_id: "{{ 'number.' ~ g ~ 'battery_discharge_rate' }}"}
+            data: {value: "{{ states('sensor.' ~ g ~ 'invertor_max_bat_rate') | int(2600) }}"}
+
+  # ---------- 7. Export ----------
+  - choose:
+      # Something is already exporting in this event (for example Home Assistant restarted at the wrong moment): take it over
+      - conditions: "{{ master and in_window and mem.x == 0 and mem.d == 0 and mem.k != 1 and fe == 'Running' }}"
+        sequence:
+          - variables:
+              mem: "{{ dict(mem, x=t, m=mem.m or 'Eco') }}"
+      # Start, only while Axle itself says this event is live
+      - conditions: >-
+          {{ master and in_window and mem.x == 0 and mem.d == 0 and mem.k != 1 and valid and ns == s and is_state(i_live, 'on')
+             and soc > i_floor and fe == 'Normal' and fc != 'Running' and pd != 'Running'
+             and not (mem.h > 0 and rate_now == 0) }}
+        sequence:
+          - variables:
+              mem: "{{ dict(mem, x=t, m=states('select.' ~ g ~ 'mode')) }}"
+          - action: number.set_value
+            continue_on_error: true
+            target: {entity_id: "{{ 'number.' ~ g ~ 'force_export_num' }}"}
+            data: {value: "{{ ((e - t) / 60) | round(0, 'ceil') }}"}
+      # Stop
+      - conditions: >-
+          {{ mem.x > 0 and (t >= e or 0 <= soc <= i_floor or soc_gone or mem.k == 1 or not master or (online and opted_out)) }}
+        sequence:
+          - variables:
+              mem: "{{ dict(mem, x=0, xe=t, d=2 if (mem.k == 1 or not master or opted_out) else 1) }}"
+          - if: "{{ fe != 'Normal' }}"
+            then:
+              - action: select.select_option
+                continue_on_error: true
+                target: {entity_id: "{{ 'select.' ~ g ~ 'force_export' }}"}
+                data: {option: Cancel}
+      # Should be exporting but isn't: ask again
+      - conditions: "{{ mem.x > 0 and fe == 'Normal' and t - mem.x > 110 and e - t > 60 }}"
+        sequence:
+          - action: number.set_value
+            continue_on_error: true
+            target: {entity_id: "{{ 'number.' ~ g ~ 'force_export_num' }}"}
+            data: {value: "{{ ((e - t) / 60) | round(0, 'ceil') }}"}
+      # Should have stopped but hasn't: ask again
+      - conditions: "{{ mem.x == 0 and mem.d > 0 and fe == 'Running' and t - mem.xe > 50 and t < e + 900 }}"
+        sequence:
+          - action: select.select_option
+            continue_on_error: true
+            target: {entity_id: "{{ 'select.' ~ g ~ 'force_export' }}"}
+            data: {option: Cancel}
+
+  # ---------- 8. Overnight charging: on in the cheap window, off outside it and during an export ----------
+  - variables:
+      sched: "{{ states('switch.' ~ g ~ 'enable_charge_schedule') }}"
+      want_sched: "{{ night and mem.x == 0 and not coming }}"
+  - if: "{{ master and sched in ['on', 'off'] and fc == 'Normal' and mem.b == 0 and t - mem.be > 50 and (sched == 'on') != want_sched }}"
+    then:
+      - action: "{{ 'switch.turn_on' if want_sched else 'switch.turn_off' }}"
+        continue_on_error: true
+        target: {entity_id: "{{ 'switch.' ~ g ~ 'enable_charge_schedule' }}"}
+
+  # ---------- 9. Car: paused during the export, put back afterwards ----------
+  - variables:
+      hold_car: "{{ mem.x > 0 or (mem.d == 1 and in_window and master) }}"
+  - choose:
+      - conditions: "{{ hold_car and zmode not in ['Stopped', 'unavailable', 'unknown'] }}"
+        sequence:
+          - variables:
+              mem: "{{ dict(mem, z=zmode) }}"
+          - action: select.select_option
+            continue_on_error: true
+            target: {entity_id: !input zappi_mode}
+            data: {option: Stopped}
+      - conditions: "{{ not hold_car and mem.z != '' and zmode == 'Stopped' }}"
+        sequence:
+          - action: select.select_option
+            continue_on_error: true
+            target: {entity_id: !input zappi_mode}
+            data: {option: "{{ mem.z }}"}
+      - conditions: "{{ not hold_car and mem.z != '' and zmode not in ['Stopped', 'unavailable', 'unknown'] }}"
+        sequence:
+          - variables:
+              mem: "{{ dict(mem, z='') }}"
+
+  # ---------- 10. Warnings: one of each per event ----------
+  - variables:
+      warn: >-
+        {{ 'n' if master and in_window and mem.x == 0 and mem.d == 0 and mem.k != 1 and t - s > 150
+           else 'l' if mem.x > 0 and t - mem.x > 300 and states('sensor.' ~ g ~ 'export_power') | float(0) < 200
+           else 'r' if mem.x == 0 and mem.xe > 0 and 600 <= t - mem.xe < 1800
+             and (fe == 'Running' or (mem.z != '' and not hold_car) or states('select.' ~ g ~ 'mode') != mem.m)
+           else '' }}
+  - if: "{{ warn != '' and warn not in mem.w }}"
+    then:
+      - variables:
+          mem: "{{ dict(mem, w=mem.w ~ warn) }}"
+          kind: warning
+          buttons: []
+          msg: >-
+            {% if warn == 'n' %}The event is on but nothing is exporting.
+            {% if not online %}Axle can't be reached.{% elif soc < 0 %}Battery level is not available.
+            {% elif soc <= i_floor %}Battery is at {{ soc | round }}%, at or below the minimum.{% else %}Check GivTCP.{% endif %}
+            {% elif warn == 'l' %}Export is on but very little is reaching the grid. Something large may be running in the house.
+            {% else %}Settings may not have gone back to normal. Check the inverter mode and the Zappi.{% endif %}
+
+  # ---------- 11. Remember, then tell the phone ----------
+  - variables:
+      packed: "{{ 'v1' ~ (mem | to_json) }}"
+  - if: "{{ packed != raw }}"
+    then:
+      - action: input_text.set_value
+        target: {entity_id: !input memory}
+        data: {value: "{{ packed }}"}
+  - if: "{{ msg | trim != '' and master }}"
+    then:
+      - action: "{{ i_notify }}"
+        continue_on_error: true
+        data:
+          title: Axle export
+          message: "{{ msg | trim }}"
+          data:
+            tag: "axle_{{ kind }}"
+            ttl: 0
+            priority: high
+            actions: "{{ buttons }}"
